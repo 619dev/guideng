@@ -27,6 +27,12 @@ const TOKEN_CHARS: &[u8] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()-_=+[]{}:,.?/";
 const ADMIN_SESSION_COOKIE: &str = "guideng_admin_session";
 const AUTO_CLEANUP_DAYS_KEY: &str = "admin.auto_cleanup_days";
+const UPSERT_DEVICE_SQL: &str = r#"
+    INSERT INTO devices (id, name, platform, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+        name = VALUES(name), platform = VALUES(platform), updated_at = VALUES(updated_at)
+"#;
 
 #[derive(Clone)]
 struct AppState {
@@ -1256,21 +1262,15 @@ impl Store {
         name: &str,
         platform: Option<String>,
     ) -> Result<Device, ApiError> {
-        let now = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO devices (id, name, platform, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?4)
-            ON DUPLICATE KEY UPDATE
-                name = VALUES(name), platform = VALUES(platform), updated_at = VALUES(updated_at)
-            "#,
-        )
-        .bind(id.to_string())
-        .bind(name)
-        .bind(platform)
-        .bind(time_to_text(now))
-        .execute(&self.db)
-        .await?;
+        let now = time_to_text(Utc::now());
+        sqlx::query(UPSERT_DEVICE_SQL)
+            .bind(id.to_string())
+            .bind(name)
+            .bind(platform)
+            .bind(&now)
+            .bind(&now)
+            .execute(&self.db)
+            .await?;
         self.device_by_id(id).await
     }
 
@@ -1636,6 +1636,12 @@ impl From<std::io::Error> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_upsert_uses_anonymous_placeholders() {
+        assert!(!UPSERT_DEVICE_SQL.contains("?1"));
+        assert_eq!(UPSERT_DEVICE_SQL.matches('?').count(), 5);
+    }
 
     fn test_state(admin_path: &str) -> AppState {
         AppState {
