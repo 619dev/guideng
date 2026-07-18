@@ -22,6 +22,10 @@ spec:
       type: STRING
       name: Admin Path
       description: URL path for the Guideng admin console.
+    - key: GUIDENG_MYSQL_PASSWORD
+      type: PASSWORD
+      name: MySQL Password
+      description: Password shared by the Guideng server and its MySQL database.
     - key: GUIDENG_AMAP_WEB_JS_API_KEY
       type: STRING
       name: AMap Web JS API Key
@@ -45,7 +49,8 @@ spec:
 
     Deploys:
 
-    - `server`: Rust API server, SQLite storage, latest 7 days of tracks.
+    - `server`: Rust API server, MySQL storage, latest 7 days of tracks.
+    - `mysql`: MySQL 8 database with persistent storage.
     - `client`: React web client.
 
     If `GUIDENG_TOKEN` or `GUIDENG_ADMIN_PASSWORD` is empty, the server generates a 128-character random value and writes it to `/data/guideng.log`.
@@ -53,6 +58,8 @@ spec:
     - name: server
       icon: https://raw.githubusercontent.com/619dev/guideng/main/client/public/assets/guideng-logo.png
       template: PREBUILT
+      dependencies:
+        - mysql
       spec:
         source:
           image: facilisvelox/guideng-server:latest
@@ -64,7 +71,7 @@ spec:
           GUIDENG_BIND:
             default: 0.0.0.0:8080
           GUIDENG_DATABASE_URL:
-            default: /data/guideng.sqlite3
+            default: mysql://guideng:${GUIDENG_MYSQL_PASSWORD}@mysql:3306/guideng
           GUIDENG_LOG_PATH:
             default: /data/guideng.log
           GUIDENG_CORS_ORIGINS:
@@ -91,6 +98,25 @@ spec:
           port: http
           http:
             path: /health
+
+    - name: mysql
+      icon: https://raw.githubusercontent.com/zeabur/service-icons/main/marketplace/mysql.svg
+      template: PREBUILT
+      spec:
+        source:
+          image: mysql:8.4
+        env:
+          MYSQL_DATABASE:
+            default: guideng
+          MYSQL_USER:
+            default: guideng
+          MYSQL_PASSWORD:
+            default: ${GUIDENG_MYSQL_PASSWORD}
+          MYSQL_ROOT_PASSWORD:
+            default: ${GUIDENG_MYSQL_PASSWORD}
+        volumes:
+          - id: mysql-data
+            dir: /var/lib/mysql
 
     - name: client
       icon: https://raw.githubusercontent.com/619dev/guideng/main/client/public/assets/guideng-logo.png

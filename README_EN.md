@@ -12,7 +12,7 @@ Guideng is a self-hosted family location sharing app. It has a Rust server in `s
 - Chinese/English admin console for viewing devices, deleting devices, clearing location records, and configuring automatic cleanup for inactive devices.
 - AMap support.
 - Automatic coordinate conversion for China map providers: AMap uses GCJ-02, while the database keeps raw GPS coordinates.
-- SQLite database storage with one week of location history per device.
+- MySQL 8 storage with a connection pool and one week of location history per device.
 - Docker, Docker Compose, and Zeabur deployment templates.
 
 ## Quick Start
@@ -37,7 +37,9 @@ Server:
 
 ```bash
 cd server
-GUIDENG_TOKEN=dev-token cargo run
+GUIDENG_TOKEN=dev-token \
+GUIDENG_DATABASE_URL='mysql://guideng:guideng@127.0.0.1:3306/guideng' \
+cargo run
 ```
 
 Client:
@@ -70,7 +72,7 @@ The script builds `guideng-server` and `guideng-client` images. It automatically
 - `GUIDENG_ADMIN_PASSWORD`: admin console password. When unset or empty, the server generates one and writes it to the log.
 - `GUIDENG_ADMIN_PATH`: admin console path, default `/admin`. For deployment, use a hard-to-guess path such as `/admin-your-random-path`.
 - `GUIDENG_BIND`: bind address, default `0.0.0.0:8080`.
-- `GUIDENG_DATABASE_URL`: SQLite database file, default `/data/guideng.sqlite3`.
+- `GUIDENG_DATABASE_URL`: MySQL connection URL, default `mysql://guideng:guideng@mysql:3306/guideng`. URL-encode special characters in passwords.
 - `GUIDENG_LOG_PATH`: log file path. By default it writes to `server/guideng.log`; Docker Compose sets it to `/data/guideng.log`.
 - `GUIDENG_CORS_ORIGINS`: comma-separated allowed origins, default `*`.
 - `GUIDENG_AMAP_WEB_JS_API_KEY`: AMap Web JavaScript API key.
@@ -135,6 +137,10 @@ sudo systemctl reload nginx
 ```
 
 It proxies `/health`, `/api/`, and the `GUIDENG_ADMIN_PATH` admin path, such as `/admin` or your custom random path, to `127.0.0.1:8080`.
+
+## Data Storage and SQLite Upgrade
+
+Docker Compose runs MySQL 8 and persists it in the `guideng-mysql` volume. Use `mysqldump` for backups. The new server accepts only a MySQL URL and does not automatically import an old SQLite file. To retain existing data, export `devices`, `locations`, and `settings`, then import them in that order (devices before locations) and keep the original SQLite file as a read-only backup until verification is complete.
 
 ## License
 

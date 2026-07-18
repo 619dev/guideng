@@ -2,7 +2,7 @@ use std::{
     env,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -16,8 +16,8 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use rand::{rngs::OsRng, Rng, RngCore};
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sqlx::{mysql::MySqlPoolOptions, MySql, Pool, Row};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
@@ -40,7 +40,7 @@ struct AppState {
 
 #[derive(Clone)]
 struct Store {
-    db: Arc<Mutex<Connection>>,
+    db: Pool<MySql>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,8 +160,8 @@ async fn main() -> Result<()> {
     )?;
     let admin_session = generate_session_secret();
     let bind = env::var("GUIDENG_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let database_url =
-        env::var("GUIDENG_DATABASE_URL").unwrap_or_else(|_| "/data/guideng.sqlite3".to_string());
+    let database_url = env::var("GUIDENG_DATABASE_URL")
+        .unwrap_or_else(|_| "mysql://guideng:guideng@mysql:3306/guideng".to_string());
     let cors_origins = env::var("GUIDENG_CORS_ORIGINS").unwrap_or_else(|_| "*".to_string());
     let map_config = MapConfig::from_env();
 
@@ -186,7 +186,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let store = Store::open(PathBuf::from(database_url))?;
+    let store = Store::open(&database_url).await?;
     let state = AppState {
         token: Arc::new(token),
         admin_password: Arc::new(admin_password),
@@ -440,7 +440,7 @@ async fn get_config(State(state): State<AppState>) -> Json<MapConfig> {
 }
 
 async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<Device>>, ApiError> {
-    Ok(Json(state.store.list_devices()?))
+    Ok(Json(state.store.list_devices().await?))
 }
 
 async fn register_device(
@@ -451,7 +451,8 @@ async fn register_device(
     let id = payload.id.unwrap_or_else(Uuid::new_v4);
     let device = state
         .store
-        .upsert_device(id, payload.name.trim(), payload.platform)?;
+        .upsert_device(id, payload.name.trim(), payload.platform)
+        .await?;
     Ok(Json(device))
 }
 
@@ -463,7 +464,7 @@ async fn update_device(
     if let Some(name) = &payload.name {
         validate_name(name)?;
     }
-    let device = state.store.update_device(id, payload)?;
+    let device = state.store.update_device(id, payload).await?;
     Ok(Json(device))
 }
 
@@ -485,8 +486,8 @@ async fn update_location(
         captured_at: payload.captured_at.unwrap_or_else(Utc::now),
         received_at: Utc::now(),
     };
-    let device = state.store.insert_location(id, location)?;
-    run_auto_cleanup(&state);
+    let device = state.store.insert_location(id, location).await?;
+    run_auto_cleanup(&state).await;
     Ok(Json(device))
 }
 
@@ -496,7 +497,7 @@ async fn list_tracks(
     Query(query): Query<TrackQuery>,
 ) -> Result<Json<Vec<Location>>, ApiError> {
     let days = query.days.unwrap_or(7).clamp(1, 7);
-    Ok(Json(state.store.list_tracks(id, days)?))
+    Ok(Json(state.store.list_tracks(id, days).await?))
 }
 
 async fn admin_index(
@@ -512,8 +513,8 @@ async fn admin_index(
         );
     }
 
-    let devices = state.store.list_admin_devices()?;
-    let auto_cleanup_days = state.store.auto_cleanup_days()?;
+    let devices = state.store.list_admin_devices().await?;
+    let auto_cleanup_days = state.store.auto_cleanup_days().await?;
     let message = admin_notice(&query, lang);
     Ok(Html(render_admin_page(
         &state,
@@ -581,7 +582,7 @@ async fn admin_delete_locations(
     Form(payload): Form<LangForm>,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    let deleted = state.store.delete_device_locations(id)?;
+    let deleted = state.store.delete_device_locations(id).await?;
     Ok(Redirect::to(&admin_notice_url(
         &state,
         AdminLang::from_option(payload.lang.as_deref()),
@@ -598,7 +599,7 @@ async fn admin_delete_device(
     Form(payload): Form<LangForm>,
 ) -> Result<Response, ApiError> {
     require_admin(&state, &headers)?;
-    state.store.delete_device(id)?;
+    state.store.delete_device(id).await?;
     Ok(Redirect::to(&admin_notice_url(
         &state,
         AdminLang::from_option(payload.lang.as_deref()),
@@ -616,7 +617,7 @@ async fn admin_delete_stale(
     require_admin(&state, &headers)?;
     let lang = AdminLang::from_option(payload.lang.as_deref());
     let days = validate_days(payload.days)?;
-    let deleted = state.store.delete_stale_devices(days)?;
+    let deleted = state.store.delete_stale_devices(days).await?;
     Ok(Redirect::to(&admin_notice_url(
         &state,
         lang,
@@ -637,9 +638,9 @@ async fn admin_set_auto_cleanup(
         Some(days) if days > 0 => Some(validate_days(days)?),
         _ => None,
     };
-    state.store.set_auto_cleanup_days(days)?;
+    state.store.set_auto_cleanup_days(days).await?;
     if let Some(days) = days {
-        let deleted = state.store.delete_stale_devices(days)?;
+        let deleted = state.store.delete_stale_devices(days).await?;
         Ok(Redirect::to(&admin_notice_url(
             &state,
             lang,
@@ -1158,18 +1159,18 @@ fn escape_html(value: &str) -> String {
 
 fn spawn_auto_cleanup(state: AppState) {
     tokio::spawn(async move {
-        run_auto_cleanup(&state);
+        run_auto_cleanup(&state).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60 * 24));
         loop {
             interval.tick().await;
-            run_auto_cleanup(&state);
+            run_auto_cleanup(&state).await;
         }
     });
 }
 
-fn run_auto_cleanup(state: &AppState) {
-    match state.store.auto_cleanup_days() {
-        Ok(Some(days)) => match state.store.delete_stale_devices(days) {
+async fn run_auto_cleanup(state: &AppState) {
+    match state.store.auto_cleanup_days().await {
+        Ok(Some(days)) => match state.store.delete_stale_devices(days).await {
             Ok(deleted) if deleted > 0 => {
                 tracing::info!("auto cleanup deleted {deleted} stale devices")
             }
@@ -1198,57 +1199,68 @@ fn validate_location(payload: &LocationRequest) -> Result<(), ApiError> {
 }
 
 impl Store {
-    fn open(db_path: PathBuf) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    async fn open(database_url: &str) -> Result<Self> {
+        let db = MySqlPoolOptions::new()
+            .max_connections(20)
+            .connect(database_url)
+            .await
+            .context("failed to connect to MySQL")?;
+        let store = Self { db };
+        store.initialize().await?;
+        Ok(store)
+    }
 
-        let conn = Connection::open(db_path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS devices (
-                id TEXT PRIMARY KEY NOT NULL,
-                name TEXT NOT NULL,
-                platform TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS locations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                device_id TEXT NOT NULL,
-                latitude REAL NOT NULL,
-                longitude REAL NOT NULL,
-                accuracy REAL,
-                altitude REAL,
-                heading REAL,
-                speed REAL,
-                battery_level REAL,
-                captured_at TEXT NOT NULL,
-                received_at TEXT NOT NULL,
-                FOREIGN KEY(device_id) REFERENCES devices(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_locations_device_received
-                ON locations(device_id, received_at DESC);
-
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY NOT NULL,
-                value TEXT NOT NULL
-            );
-            "#,
-        )?;
-
+    #[cfg(test)]
+    fn connect_lazy(database_url: &str) -> Result<Self> {
         Ok(Self {
-            db: Arc::new(Mutex::new(conn)),
+            db: MySqlPoolOptions::new().connect_lazy(database_url)?,
         })
     }
 
-    fn list_devices(&self) -> Result<Vec<Device>, ApiError> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare(
+    async fn initialize(&self) -> Result<()> {
+        for statement in [
+            r#"
+            CREATE TABLE IF NOT EXISTS devices (
+                id CHAR(36) PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                platform VARCHAR(255),
+                created_at VARCHAR(35) NOT NULL,
+                updated_at VARCHAR(35) NOT NULL,
+                INDEX idx_devices_updated (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS locations (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                device_id CHAR(36) NOT NULL,
+                latitude DOUBLE NOT NULL,
+                longitude DOUBLE NOT NULL,
+                accuracy DOUBLE,
+                altitude DOUBLE,
+                heading DOUBLE,
+                speed DOUBLE,
+                battery_level DOUBLE,
+                captured_at VARCHAR(35) NOT NULL,
+                received_at VARCHAR(35) NOT NULL,
+                CONSTRAINT fk_locations_device FOREIGN KEY(device_id)
+                    REFERENCES devices(id) ON DELETE CASCADE,
+                INDEX idx_locations_device_received (device_id, received_at, id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            "#,
+            r#"
+            CREATE TABLE IF NOT EXISTS settings (
+                `key` VARCHAR(255) PRIMARY KEY,
+                value TEXT NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            "#,
+        ] {
+            sqlx::query(statement).execute(&self.db).await?;
+        }
+        Ok(())
+    }
+
+    async fn list_devices(&self) -> Result<Vec<Device>, ApiError> {
+        let rows = sqlx::query(
             r#"
             SELECT
                 d.id, d.name, d.platform, d.created_at, d.updated_at,
@@ -1263,102 +1275,101 @@ impl Store {
             )
             ORDER BY d.updated_at DESC
             "#,
-        )?;
-        let rows = statement.query_map([], row_to_device)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(ApiError::from)
+        )
+        .fetch_all(&self.db)
+        .await?;
+        rows.iter().map(row_to_device).collect()
     }
 
-    fn upsert_device(
+    async fn upsert_device(
         &self,
         id: Uuid,
         name: &str,
         platform: Option<String>,
     ) -> Result<Device, ApiError> {
-        let conn = self.conn()?;
         let now = Utc::now();
-        conn.execute(
+        sqlx::query(
             r#"
             INSERT INTO devices (id, name, platform, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                platform = excluded.platform,
-                updated_at = excluded.updated_at
+            ON DUPLICATE KEY UPDATE
+                name = VALUES(name), platform = VALUES(platform), updated_at = VALUES(updated_at)
             "#,
-            params![id.to_string(), name, platform, time_to_text(now)],
-        )?;
-        self.device_by_id_locked(&conn, id)
+        )
+        .bind(id.to_string())
+        .bind(name)
+        .bind(platform)
+        .bind(time_to_text(now))
+        .execute(&self.db)
+        .await?;
+        self.device_by_id(id).await
     }
 
-    fn update_device(&self, id: Uuid, payload: UpdateDeviceRequest) -> Result<Device, ApiError> {
-        let conn = self.conn()?;
-        let current = self.device_by_id_locked(&conn, id)?;
+    async fn update_device(
+        &self,
+        id: Uuid,
+        payload: UpdateDeviceRequest,
+    ) -> Result<Device, ApiError> {
+        let current = self.device_by_id(id).await?;
         let name = payload.name.unwrap_or(current.name);
         let platform = payload.platform.or(current.platform);
-        conn.execute(
-            "UPDATE devices SET name = ?1, platform = ?2, updated_at = ?3 WHERE id = ?4",
-            params![
-                name.trim(),
-                platform,
-                time_to_text(Utc::now()),
-                id.to_string()
-            ],
-        )?;
-        self.device_by_id_locked(&conn, id)
+        sqlx::query("UPDATE devices SET name = ?, platform = ?, updated_at = ? WHERE id = ?")
+            .bind(name.trim())
+            .bind(platform)
+            .bind(time_to_text(Utc::now()))
+            .bind(id.to_string())
+            .execute(&self.db)
+            .await?;
+        self.device_by_id(id).await
     }
 
-    fn insert_location(&self, id: Uuid, location: Location) -> Result<Device, ApiError> {
-        let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
-        let exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM devices WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
+    async fn insert_location(&self, id: Uuid, location: Location) -> Result<Device, ApiError> {
+        let mut tx = self.db.begin().await?;
+        let exists = sqlx::query("SELECT id FROM devices WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
         if exists.is_none() {
             return Err(ApiError::not_found("device not found"));
         }
 
         let now = Utc::now();
-        tx.execute(
+        sqlx::query(
             r#"
             INSERT INTO locations (
                 device_id, latitude, longitude, accuracy, altitude, heading, speed,
                 battery_level, captured_at, received_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
-            params![
-                id.to_string(),
-                location.latitude,
-                location.longitude,
-                location.accuracy,
-                location.altitude,
-                location.heading,
-                location.speed,
-                location.battery_level,
-                time_to_text(location.captured_at),
-                time_to_text(location.received_at),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE devices SET updated_at = ?1 WHERE id = ?2",
-            params![time_to_text(now), id.to_string()],
-        )?;
-        tx.execute(
-            "DELETE FROM locations WHERE received_at < ?1",
-            params![time_to_text(Utc::now() - Duration::days(7))],
-        )?;
-        tx.commit()?;
-        self.device_by_id_locked(&conn, id)
+        )
+        .bind(id.to_string())
+        .bind(location.latitude)
+        .bind(location.longitude)
+        .bind(location.accuracy)
+        .bind(location.altitude)
+        .bind(location.heading)
+        .bind(location.speed)
+        .bind(location.battery_level)
+        .bind(time_to_text(location.captured_at))
+        .bind(time_to_text(location.received_at))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE devices SET updated_at = ? WHERE id = ?")
+            .bind(time_to_text(now))
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM locations WHERE received_at < ?")
+            .bind(time_to_text(Utc::now() - Duration::days(7)))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.device_by_id(id).await
     }
 
-    fn list_admin_devices(&self) -> Result<Vec<AdminDevice>, ApiError> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare(
+    async fn list_admin_devices(&self) -> Result<Vec<AdminDevice>, ApiError> {
+        let rows = sqlx::query(
             r#"
             SELECT
                 d.id, d.name, d.platform, d.created_at, d.updated_at,
@@ -1379,64 +1390,61 @@ impl Store {
                 l.speed, l.battery_level, l.captured_at, l.received_at
             ORDER BY d.updated_at DESC
             "#,
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(AdminDevice {
-                device: row_to_device(row)?,
-                location_count: row.get(15)?,
+        )
+        .fetch_all(&self.db)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AdminDevice {
+                    device: row_to_device(row)?,
+                    location_count: row.try_get(15)?,
+                })
             })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(ApiError::from)
+            .collect()
     }
 
-    fn delete_device_locations(&self, id: Uuid) -> Result<usize, ApiError> {
-        let conn = self.conn()?;
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT id FROM devices WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
+    async fn delete_device_locations(&self, id: Uuid) -> Result<usize, ApiError> {
+        let exists = sqlx::query("SELECT id FROM devices WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.db)
+            .await?;
         if exists.is_none() {
             return Err(ApiError::not_found("device not found"));
         }
-        conn.execute(
-            "DELETE FROM locations WHERE device_id = ?1",
-            params![id.to_string()],
-        )
-        .map_err(ApiError::from)
+        let result = sqlx::query("DELETE FROM locations WHERE device_id = ?")
+            .bind(id.to_string())
+            .execute(&self.db)
+            .await?;
+        Ok(result.rows_affected() as usize)
     }
 
-    fn delete_device(&self, id: Uuid) -> Result<usize, ApiError> {
-        let conn = self.conn()?;
-        let deleted = conn.execute("DELETE FROM devices WHERE id = ?1", params![id.to_string()])?;
+    async fn delete_device(&self, id: Uuid) -> Result<usize, ApiError> {
+        let deleted = sqlx::query("DELETE FROM devices WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&self.db)
+            .await?
+            .rows_affected() as usize;
         if deleted == 0 {
             return Err(ApiError::not_found("device not found"));
         }
         Ok(deleted)
     }
 
-    fn delete_stale_devices(&self, days: i64) -> Result<usize, ApiError> {
-        let conn = self.conn()?;
+    async fn delete_stale_devices(&self, days: i64) -> Result<usize, ApiError> {
         let cutoff = Utc::now() - Duration::days(days);
-        conn.execute(
-            "DELETE FROM devices WHERE updated_at < ?1",
-            params![time_to_text(cutoff)],
-        )
-        .map_err(ApiError::from)
+        let result = sqlx::query("DELETE FROM devices WHERE updated_at < ?")
+            .bind(time_to_text(cutoff))
+            .execute(&self.db)
+            .await?;
+        Ok(result.rows_affected() as usize)
     }
 
-    fn auto_cleanup_days(&self) -> Result<Option<i64>, ApiError> {
-        let conn = self.conn()?;
-        let value: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![AUTO_CLEANUP_DAYS_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
+    async fn auto_cleanup_days(&self) -> Result<Option<i64>, ApiError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE `key` = ?")
+                .bind(AUTO_CLEANUP_DAYS_KEY)
+                .fetch_optional(&self.db)
+                .await?;
         value
             .map(|value| {
                 value
@@ -1446,69 +1454,55 @@ impl Store {
             .transpose()
     }
 
-    fn set_auto_cleanup_days(&self, days: Option<i64>) -> Result<(), ApiError> {
-        let conn = self.conn()?;
+    async fn set_auto_cleanup_days(&self, days: Option<i64>) -> Result<(), ApiError> {
         if let Some(days) = days {
-            conn.execute(
+            sqlx::query(
                 r#"
-                INSERT INTO settings (key, value)
-                VALUES (?1, ?2)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                INSERT INTO settings (`key`, value) VALUES (?, ?)
+                ON DUPLICATE KEY UPDATE value = VALUES(value)
                 "#,
-                params![AUTO_CLEANUP_DAYS_KEY, days.to_string()],
-            )?;
+            )
+            .bind(AUTO_CLEANUP_DAYS_KEY)
+            .bind(days.to_string())
+            .execute(&self.db)
+            .await?;
         } else {
-            conn.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                params![AUTO_CLEANUP_DAYS_KEY],
-            )?;
+            sqlx::query("DELETE FROM settings WHERE `key` = ?")
+                .bind(AUTO_CLEANUP_DAYS_KEY)
+                .execute(&self.db)
+                .await?;
         }
         Ok(())
     }
 
-    fn list_tracks(&self, id: Uuid, days: i64) -> Result<Vec<Location>, ApiError> {
-        let conn = self.conn()?;
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT id FROM devices WHERE id = ?1",
-                params![id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
+    async fn list_tracks(&self, id: Uuid, days: i64) -> Result<Vec<Location>, ApiError> {
+        let exists = sqlx::query("SELECT id FROM devices WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.db)
+            .await?;
         if exists.is_none() {
             return Err(ApiError::not_found("device not found"));
         }
 
         let since = Utc::now() - Duration::days(days);
-        let mut statement = conn.prepare(
+        let rows = sqlx::query(
             r#"
             SELECT id, latitude, longitude, accuracy, altitude, heading, speed,
                    battery_level, captured_at, received_at
             FROM locations
-            WHERE device_id = ?1 AND received_at >= ?2
+            WHERE device_id = ? AND received_at >= ?
             ORDER BY received_at ASC, id ASC
             "#,
-        )?;
-        let rows = statement.query_map(params![id.to_string(), time_to_text(since)], |row| {
-            Ok(Location {
-                id: Some(row.get(0)?),
-                latitude: row.get(1)?,
-                longitude: row.get(2)?,
-                accuracy: row.get(3)?,
-                altitude: row.get(4)?,
-                heading: row.get(5)?,
-                speed: row.get(6)?,
-                battery_level: row.get(7)?,
-                captured_at: text_to_time(row.get::<_, String>(8)?)?,
-                received_at: text_to_time(row.get::<_, String>(9)?)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(ApiError::from)
+        )
+        .bind(id.to_string())
+        .bind(time_to_text(since))
+        .fetch_all(&self.db)
+        .await?;
+        rows.iter().map(row_to_location).collect()
     }
 
-    fn device_by_id_locked(&self, conn: &Connection, id: Uuid) -> Result<Device, ApiError> {
-        conn.query_row(
+    async fn device_by_id(&self, id: Uuid) -> Result<Device, ApiError> {
+        let row = sqlx::query(
             r#"
             SELECT
                 d.id, d.name, d.platform, d.created_at, d.updated_at,
@@ -1521,47 +1515,43 @@ impl Store {
                 ORDER BY received_at DESC, id DESC
                 LIMIT 1
             )
-            WHERE d.id = ?1
+            WHERE d.id = ?
             "#,
-            params![id.to_string()],
-            row_to_device,
         )
-        .optional()?
-        .ok_or(ApiError::not_found("device not found"))
-    }
-
-    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ApiError> {
-        self.db
-            .lock()
-            .map_err(|_| ApiError::internal("database lock is poisoned"))
+        .bind(id.to_string())
+        .fetch_optional(&self.db)
+        .await?
+        .ok_or(ApiError::not_found("device not found"))?;
+        row_to_device(&row)
     }
 }
 
-fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Device> {
-    let location_id: Option<i64> = row.get(5)?;
+fn row_to_device(row: &sqlx::mysql::MySqlRow) -> Result<Device, ApiError> {
+    let location_id: Option<i64> = row.try_get(5)?;
     let last_location = if let Some(location_id) = location_id {
         Some(Location {
             id: Some(location_id),
-            latitude: row.get(6)?,
-            longitude: row.get(7)?,
-            accuracy: row.get(8)?,
-            altitude: row.get(9)?,
-            heading: row.get(10)?,
-            speed: row.get(11)?,
-            battery_level: row.get(12)?,
-            captured_at: text_to_time(row.get::<_, String>(13)?)?,
-            received_at: text_to_time(row.get::<_, String>(14)?)?,
+            latitude: row.try_get(6)?,
+            longitude: row.try_get(7)?,
+            accuracy: row.try_get(8)?,
+            altitude: row.try_get(9)?,
+            heading: row.try_get(10)?,
+            speed: row.try_get(11)?,
+            battery_level: row.try_get(12)?,
+            captured_at: text_to_time(row.try_get(13)?)?,
+            received_at: text_to_time(row.try_get(14)?)?,
         })
     } else {
         None
     };
 
     Ok(Device {
-        id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(parse_error)?,
-        name: row.get(1)?,
-        platform: row.get(2)?,
-        created_at: text_to_time(row.get::<_, String>(3)?)?,
-        updated_at: text_to_time(row.get::<_, String>(4)?)?,
+        id: Uuid::parse_str(&row.try_get::<String, _>(0)?)
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        name: row.try_get(1)?,
+        platform: row.try_get(2)?,
+        created_at: text_to_time(row.try_get(3)?)?,
+        updated_at: text_to_time(row.try_get(4)?)?,
         last_location,
     })
 }
@@ -1570,14 +1560,25 @@ fn time_to_text(value: DateTime<Utc>) -> String {
     value.to_rfc3339()
 }
 
-fn text_to_time(value: String) -> rusqlite::Result<DateTime<Utc>> {
+fn text_to_time(value: String) -> Result<DateTime<Utc>, ApiError> {
     DateTime::parse_from_rfc3339(&value)
         .map(|value| value.with_timezone(&Utc))
-        .map_err(parse_error)
+        .map_err(|error| ApiError::internal(error.to_string()))
 }
 
-fn parse_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+fn row_to_location(row: &sqlx::mysql::MySqlRow) -> Result<Location, ApiError> {
+    Ok(Location {
+        id: Some(row.try_get(0)?),
+        latitude: row.try_get(1)?,
+        longitude: row.try_get(2)?,
+        accuracy: row.try_get(3)?,
+        altitude: row.try_get(4)?,
+        heading: row.try_get(5)?,
+        speed: row.try_get(6)?,
+        battery_level: row.try_get(7)?,
+        captured_at: text_to_time(row.try_get(8)?)?,
+        received_at: text_to_time(row.try_get(9)?)?,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1644,8 +1645,8 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-impl From<rusqlite::Error> for ApiError {
-    fn from(error: rusqlite::Error) -> Self {
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
         anyhow::Error::from(error).into()
     }
 }
@@ -1661,13 +1662,13 @@ mod tests {
     use super::*;
 
     fn test_state(admin_path: &str) -> AppState {
-        let db_path = std::env::temp_dir().join(format!("guideng-test-{}.sqlite3", Uuid::new_v4()));
         AppState {
             token: Arc::new("test-token".to_string()),
             admin_password: Arc::new("test-password".to_string()),
             admin_path: Arc::new(admin_path.to_string()),
             admin_session: Arc::new("test-session".to_string()),
-            store: Store::open(db_path).expect("test database should open"),
+            store: Store::connect_lazy("mysql://guideng:guideng@localhost:3306/guideng_test")
+                .expect("test pool should be created lazily"),
             map_config: MapConfig {
                 provider: "amap",
                 amap_web_js_api_key: None,
@@ -1678,8 +1679,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn admin_url_keeps_query_on_admin_path() {
+    #[tokio::test]
+    async fn admin_url_keeps_query_on_admin_path() {
         let state = test_state("/adminfm6190123onwf");
 
         assert_eq!(
@@ -1688,16 +1689,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn admin_url_keeps_child_paths_under_admin_path() {
+    #[tokio::test]
+    async fn admin_url_keeps_child_paths_under_admin_path() {
         let state = test_state("/adminfm6190123onwf");
 
         assert_eq!(admin_url(&state, "/login"), "/adminfm6190123onwf/login");
         assert_eq!(admin_url(&state, "login"), "/adminfm6190123onwf/login");
     }
 
-    #[test]
-    fn admin_notice_url_keeps_language_and_count() {
+    #[tokio::test]
+    async fn admin_notice_url_keeps_language_and_count() {
         let state = test_state("/adminfm6190123onwf");
 
         assert_eq!(
@@ -1706,8 +1707,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn render_admin_page_uses_english_labels_and_keeps_language_in_forms() {
+    #[tokio::test]
+    async fn render_admin_page_uses_english_labels_and_keeps_language_in_forms() {
         let state = test_state("/adminfm6190123onwf");
         let html = render_admin_page(&state, &[], None, None, AdminLang::En);
 
@@ -1718,8 +1719,8 @@ mod tests {
         assert!(html.contains(r#"href="/adminfm6190123onwf?lang=zh""#));
     }
 
-    #[test]
-    fn render_login_page_uses_english_labels() {
+    #[tokio::test]
+    async fn render_login_page_uses_english_labels() {
         let state = test_state("/adminfm6190123onwf");
         let html = render_login_page(&state, Some(AdminLang::En.login_error()), AdminLang::En);
 

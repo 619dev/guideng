@@ -7,7 +7,7 @@ services:
       GUIDENG_ADMIN_PASSWORD: ${GUIDENG_ADMIN_PASSWORD:-}
       GUIDENG_ADMIN_PATH: ${GUIDENG_ADMIN_PATH:-/admin}
       GUIDENG_BIND: 0.0.0.0:8080
-      GUIDENG_DATABASE_URL: /data/guideng.sqlite3
+      GUIDENG_DATABASE_URL: ${GUIDENG_DATABASE_URL:-mysql://guideng:guideng@mysql:3306/guideng}
       GUIDENG_LOG_PATH: /data/guideng.log
       GUIDENG_CORS_ORIGINS: ${GUIDENG_CORS_ORIGINS:-*}
       GUIDENG_AMAP_WEB_JS_API_KEY: ${GUIDENG_AMAP_WEB_JS_API_KEY:-}
@@ -18,6 +18,25 @@ services:
       - guideng-data:/data
     ports:
       - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: guideng
+      MYSQL_USER: guideng
+      MYSQL_PASSWORD: guideng
+      MYSQL_ROOT_PASSWORD: ${GUIDENG_MYSQL_ROOT_PASSWORD:-change-this-root-password}
+    volumes:
+      - guideng-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uguideng -pguideng --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
 
   client:
     image: ${GUIDENG_CLIENT_IMAGE:-facilisvelox/guideng-client:latest}
@@ -29,3 +48,4 @@ services:
 
 volumes:
   guideng-data:
+  guideng-mysql:

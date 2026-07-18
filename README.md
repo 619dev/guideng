@@ -14,7 +14,7 @@
 - 提供中文/英文管理后台，可查看客户端、删除客户端、清理位置记录，并配置自动清理未更新客户端。
 - 支持高德地图。
 - 国内地图展示时自动处理坐标偏移：高德使用 GCJ-02，数据库保留原始 GPS 坐标。
-- 使用 SQLite 数据库保存数据。
+- 使用 MySQL 8 数据库和连接池保存数据，支持稳定的并发位置上报与轨迹读取。
 - 记录每个设备最近 7 天的行动轨迹。
 - 提供 Dockerfile、Docker Compose 和 Zeabur 部署模板。
 - 提供多架构 Docker 镜像构建和推送脚本。
@@ -49,7 +49,9 @@ GUIDENG_TOKEN=replace-with-a-long-random-token docker compose up -d
 
 ```bash
 cd server
-GUIDENG_TOKEN=dev-token cargo run
+GUIDENG_TOKEN=dev-token \
+GUIDENG_DATABASE_URL='mysql://guideng:guideng@127.0.0.1:3306/guideng' \
+cargo run
 ```
 
 客户端：
@@ -93,7 +95,7 @@ IMAGES=client VITE_DEFAULT_SERVER_URL=https://guideng.example.com ./build-and-pu
 - `GUIDENG_ADMIN_PASSWORD`：管理后台密码。不设置或为空时，服务端会自动生成并输出到日志中。
 - `GUIDENG_ADMIN_PATH`：管理后台访问路径，默认 `/admin`。建议部署时改成不容易猜到的路径，例如 `/admin-your-random-path`。
 - `GUIDENG_BIND`：监听地址，默认 `0.0.0.0:8080`。
-- `GUIDENG_DATABASE_URL`：SQLite 数据库文件路径，默认 `/data/guideng.sqlite3`。
+- `GUIDENG_DATABASE_URL`：MySQL 连接 URL，默认 `mysql://guideng:guideng@mysql:3306/guideng`。密码中含特殊字符时需进行 URL 编码。
 - `GUIDENG_LOG_PATH`：日志文件路径。默认写入项目 `server/guideng.log`；Docker Compose 中默认写入 `/data/guideng.log`。
 - `GUIDENG_CORS_ORIGINS`：允许跨域访问的来源，多个来源用英文逗号分隔，默认 `*`。
 - `GUIDENG_AMAP_WEB_JS_API_KEY`：高德 Web 端 JavaScript API Key。
@@ -189,9 +191,13 @@ sudo systemctl reload nginx
 
 ## 数据存储
 
-归灯默认使用 SQLite。Docker 部署时数据库位于容器内 `/data/guideng.sqlite3`，并通过 Compose volume 持久化。
+归灯使用 MySQL 8。Docker Compose 会启动 `mysql` 服务，数据库数据保存在 `guideng-mysql` volume；服务端日志仍保存在 `guideng-data` volume。
 
-如果你要备份数据，备份 `/data` 对应的 volume 或 SQLite 文件即可。
+备份可使用 `mysqldump`，恢复可使用 `mysql` 客户端。升级前应同时备份 MySQL 数据和 `/data/guideng.log`。
+
+### 从 SQLite 升级
+
+新版服务端只接受 MySQL 连接 URL，不会读取原有 SQLite 文件，也不会自动搬迁历史数据。若需要保留既有设备和轨迹，请在升级前导出 SQLite 中的 `devices`、`locations`、`settings` 三张表，再按同名字段导入 MySQL；导入时先导入 `devices`，再导入 `locations` 和 `settings`。完成校验前请保留原 SQLite 文件的只读备份。
 
 ## 注意事项
 

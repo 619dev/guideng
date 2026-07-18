@@ -50,7 +50,7 @@ cd /opt/guideng
 
 ## 3. 修改 Docker Compose
 
-本地部署时，请先删除 `docker-compose.yml` 中的 `client` 部分，只保留服务端。
+本地部署时，请删除 `docker-compose.yml` 中的 `client` 部分，保留 `server` 和 `mysql` 服务。
 
 需要删除的部分大致如下：
 
@@ -76,7 +76,7 @@ services:
       GUIDENG_ADMIN_PASSWORD: ${GUIDENG_ADMIN_PASSWORD:-}
       GUIDENG_ADMIN_PATH: ${GUIDENG_ADMIN_PATH:-/admin}
       GUIDENG_BIND: 0.0.0.0:8080
-      GUIDENG_DATABASE_URL: /data/guideng.sqlite3
+      GUIDENG_DATABASE_URL: mysql://guideng:guideng@mysql:3306/guideng
       GUIDENG_LOG_PATH: /data/guideng.log
       GUIDENG_CORS_ORIGINS: ${GUIDENG_CORS_ORIGINS:-*}
       GUIDENG_AMAP_WEB_JS_API_KEY: ${GUIDENG_AMAP_WEB_JS_API_KEY:-}
@@ -87,9 +87,28 @@ services:
       - guideng-data:/data
     ports:
       - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: guideng
+      MYSQL_USER: guideng
+      MYSQL_PASSWORD: guideng
+      MYSQL_ROOT_PASSWORD: ${GUIDENG_MYSQL_ROOT_PASSWORD:-change-this-root-password}
+    volumes:
+      - guideng-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uguideng -pguideng --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   guideng-data:
+  guideng-mysql:
 ```
 
 ## 4. 设置 Token 和管理后台
@@ -331,10 +350,10 @@ docker compose pull server
 docker compose up -d
 ```
 
-备份数据：
+备份 MySQL 数据（输出文件位于当前目录）：
 
 ```bash
-docker run --rm -v guideng_guideng-data:/data -v "$PWD":/backup alpine tar czf /backup/guideng-data.tar.gz /data
+docker compose exec -T mysql mysqldump -uguideng -pguideng --single-transaction guideng > guideng.sql
 ```
 
 恢复数据前请先停止服务：
@@ -349,5 +368,5 @@ docker compose down
 - 不要把 Token 发给不需要访问位置数据的人。
 - 为管理后台设置强密码，并把 `GUIDENG_ADMIN_PATH` 改成不容易猜到的路径。
 - 建议只开放 Nginx 的 `80` 和 `443` 端口，对外不要直接开放 `8080`。
-- 建议定期备份 SQLite 数据库。
+- 建议定期使用 `mysqldump` 备份 MySQL 数据库，并妥善保管备份。
 - 如果设备无法获取定位权限，优先检查是否使用 HTTPS。

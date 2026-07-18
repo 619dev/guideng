@@ -50,7 +50,7 @@ If you are not using Git, upload the whole project directory to the server.
 
 ## 3. Edit Docker Compose
 
-For this local deployment flow, delete the `client` section from `docker-compose.yml` and keep only the backend service.
+For this local deployment flow, delete the `client` section from `docker-compose.yml` and keep both the `server` and `mysql` services.
 
 Remove a section similar to this:
 
@@ -76,7 +76,7 @@ services:
       GUIDENG_ADMIN_PASSWORD: ${GUIDENG_ADMIN_PASSWORD:-}
       GUIDENG_ADMIN_PATH: ${GUIDENG_ADMIN_PATH:-/admin}
       GUIDENG_BIND: 0.0.0.0:8080
-      GUIDENG_DATABASE_URL: /data/guideng.sqlite3
+      GUIDENG_DATABASE_URL: mysql://guideng:guideng@mysql:3306/guideng
       GUIDENG_LOG_PATH: /data/guideng.log
       GUIDENG_CORS_ORIGINS: ${GUIDENG_CORS_ORIGINS:-*}
       GUIDENG_AMAP_WEB_JS_API_KEY: ${GUIDENG_AMAP_WEB_JS_API_KEY:-}
@@ -87,9 +87,28 @@ services:
       - guideng-data:/data
     ports:
       - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: guideng
+      MYSQL_USER: guideng
+      MYSQL_PASSWORD: guideng
+      MYSQL_ROOT_PASSWORD: ${GUIDENG_MYSQL_ROOT_PASSWORD:-change-this-root-password}
+    volumes:
+      - guideng-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uguideng -pguideng --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
 volumes:
   guideng-data:
+  guideng-mysql:
 ```
 
 ## 4. Set the Token and Admin Console
@@ -331,10 +350,10 @@ docker compose pull server
 docker compose up -d
 ```
 
-Back up data:
+Back up MySQL data (the output file is written to the current directory):
 
 ```bash
-docker run --rm -v guideng_guideng-data:/data -v "$PWD":/backup alpine tar czf /backup/guideng-data.tar.gz /data
+docker compose exec -T mysql mysqldump -uguideng -pguideng --single-transaction guideng > guideng.sql
 ```
 
 Stop the service before restoring data:
@@ -349,5 +368,5 @@ docker compose down
 - Do not share the token with anyone who should not access location data.
 - Set a strong admin password and change `GUIDENG_ADMIN_PATH` to a hard-to-guess path.
 - Expose only Nginx ports `80` and `443` publicly. Avoid exposing `8080` directly.
-- Back up the SQLite database regularly.
+- Back up the MySQL database regularly with `mysqldump` and protect the backup files.
 - If a device cannot get location permission, check whether you are using HTTPS first.
