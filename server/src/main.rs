@@ -1601,6 +1601,13 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status.is_server_error() {
+            tracing::error!(
+                status = self.status.as_u16(),
+                error = %self.message,
+                "API request failed"
+            );
+        }
         (self.status, Json(ErrorResponse::new(self.message))).into_response()
     }
 }

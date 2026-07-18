@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS devices (
     id CHAR(36) PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
-    platform VARCHAR(255),
+    platform TEXT,
     created_at VARCHAR(35) NOT NULL,
     updated_at VARCHAR(35) NOT NULL,
     INDEX idx_devices_updated (updated_at)
@@ -28,3 +28,5 @@ CREATE TABLE IF NOT EXISTS settings (
     `key` VARCHAR(255) PRIMARY KEY,
     value TEXT NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+ALTER TABLE devices MODIFY COLUMN platform TEXT NULL;
