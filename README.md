@@ -193,11 +193,9 @@ sudo systemctl reload nginx
 
 归灯使用 MySQL 8。Docker Compose 会启动 `mysql` 服务，数据库数据保存在 `guideng-mysql` volume；服务端日志仍保存在 `guideng-data` volume。
 
+首次创建 MySQL 数据卷时，官方 MySQL 镜像会自动执行 `server/init.sql` 创建所需数据表。该文件使用 `CREATE TABLE IF NOT EXISTS`，不会覆盖已有表或数据。
+
 备份可使用 `mysqldump`，恢复可使用 `mysql` 客户端。升级前应同时备份 MySQL 数据和 `/data/guideng.log`。
-
-### 从 SQLite 升级
-
-新版服务端只接受 MySQL 连接 URL，不会读取原有 SQLite 文件，也不会自动搬迁历史数据。若需要保留既有设备和轨迹，请在升级前导出 SQLite 中的 `devices`、`locations`、`settings` 三张表，再按同名字段导入 MySQL；导入时先导入 `devices`，再导入 `locations` 和 `settings`。完成校验前请保留原 SQLite 文件的只读备份。
 
 ## 注意事项
 

@@ -100,8 +100,9 @@ services:
       MYSQL_ROOT_PASSWORD: ${GUIDENG_MYSQL_ROOT_PASSWORD:-change-this-root-password}
     volumes:
       - guideng-mysql:/var/lib/mysql
+      - ./server/init.sql:/docker-entrypoint-initdb.d/001-guideng.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uguideng -pguideng --silent"]
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -uguideng -pguideng guideng -e 'SELECT 1 FROM devices LIMIT 1' --silent"]
       interval: 5s
       timeout: 5s
       retries: 20

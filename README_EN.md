@@ -138,9 +138,9 @@ sudo systemctl reload nginx
 
 It proxies `/health`, `/api/`, and the `GUIDENG_ADMIN_PATH` admin path, such as `/admin` or your custom random path, to `127.0.0.1:8080`.
 
-## Data Storage and SQLite Upgrade
+## Data Storage
 
-Docker Compose runs MySQL 8 and persists it in the `guideng-mysql` volume. Use `mysqldump` for backups. The new server accepts only a MySQL URL and does not automatically import an old SQLite file. To retain existing data, export `devices`, `locations`, and `settings`, then import them in that order (devices before locations) and keep the original SQLite file as a read-only backup until verification is complete.
+Docker Compose runs MySQL 8 and persists it in the `guideng-mysql` volume. When the volume is first created, the official MySQL image automatically runs `server/init.sql` to create the required tables. The script uses `CREATE TABLE IF NOT EXISTS` and does not overwrite existing tables or data. Use `mysqldump` for backups.
 
 ## License
 

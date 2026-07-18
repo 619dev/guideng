@@ -139,51 +139,63 @@ function App() {
   }, [lang]);
 
   useEffect(() => {
-    if (!session) return;
-    setEditingName(session.deviceName);
-    registerDevice(session)
-      .then(() => Promise.all([refreshDevices(session), refreshConfig(session)]))
-      .catch(showError);
-  }, [session]);
-
-  useEffect(() => {
     if (!session || !selectedDeviceId) return;
     refreshTracks(session, selectedDeviceId).catch(showError);
   }, [session, selectedDeviceId]);
 
   useEffect(() => {
     if (!session) return;
+    const activeSession = session;
     let watchId: number | null = null;
+    let timer: number | null = null;
     let cancelled = false;
 
-    if ('geolocation' in navigator) {
-      setStatus('locating');
-      watchId = navigator.geolocation.watchPosition(
-        async (position) => {
-          if (cancelled) return;
-          setStatus('sharing');
-          try {
-            await sendLocation(session, position);
-            await refreshDevices(session);
-            setError('');
-          } catch (err) {
-            showError(err);
-          }
-        },
-        (err) => {
-          setStatus('idle');
-          setError(err.message);
-        },
-        { enableHighAccuracy: true, maximumAge: 15_000, timeout: 20_000 },
-      );
-    } else {
-      setError('Geolocation is not available in this browser.');
+    async function initialize() {
+      setEditingName(activeSession.deviceName);
+      try {
+        // A cached mobile position can arrive immediately, so the device must exist
+        // before watchPosition is allowed to upload its first location.
+        await registerDevice(activeSession);
+        if (cancelled) return;
+
+        Promise.all([refreshDevices(activeSession), refreshConfig(activeSession)]).catch((err) => {
+          if (!cancelled) showError(err);
+        });
+
+        if (!('geolocation' in navigator)) {
+          setError('Geolocation is not available in this browser.');
+          return;
+        }
+
+        setStatus('locating');
+        watchId = navigator.geolocation.watchPosition(
+          async (position) => {
+            if (cancelled) return;
+            setStatus('sharing');
+            try {
+              await sendLocation(activeSession, position);
+              await refreshDevices(activeSession);
+              setError('');
+            } catch (err) {
+              showError(err);
+            }
+          },
+          (err) => {
+            setStatus('idle');
+            setError(err.message);
+          },
+          { enableHighAccuracy: true, maximumAge: 15_000, timeout: 20_000 },
+        );
+        timer = window.setInterval(() => refreshDevices(activeSession).catch(showError), 15_000);
+      } catch (err) {
+        if (!cancelled) showError(err);
+      }
     }
 
-    const timer = window.setInterval(() => refreshDevices(session).catch(showError), 15_000);
+    initialize();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
     };
   }, [session]);

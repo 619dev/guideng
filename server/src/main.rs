@@ -1218,42 +1218,11 @@ impl Store {
     }
 
     async fn initialize(&self) -> Result<()> {
-        for statement in [
-            r#"
-            CREATE TABLE IF NOT EXISTS devices (
-                id CHAR(36) PRIMARY KEY,
-                name VARCHAR(255) NOT NULL,
-                platform VARCHAR(255),
-                created_at VARCHAR(35) NOT NULL,
-                updated_at VARCHAR(35) NOT NULL,
-                INDEX idx_devices_updated (updated_at)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS locations (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                device_id CHAR(36) NOT NULL,
-                latitude DOUBLE NOT NULL,
-                longitude DOUBLE NOT NULL,
-                accuracy DOUBLE,
-                altitude DOUBLE,
-                heading DOUBLE,
-                speed DOUBLE,
-                battery_level DOUBLE,
-                captured_at VARCHAR(35) NOT NULL,
-                received_at VARCHAR(35) NOT NULL,
-                CONSTRAINT fk_locations_device FOREIGN KEY(device_id)
-                    REFERENCES devices(id) ON DELETE CASCADE,
-                INDEX idx_locations_device_received (device_id, received_at, id)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS settings (
-                `key` VARCHAR(255) PRIMARY KEY,
-                value TEXT NOT NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
-            "#,
-        ] {
+        for statement in include_str!("../init.sql")
+            .split(';')
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+        {
             sqlx::query(statement).execute(&self.db).await?;
         }
         Ok(())
