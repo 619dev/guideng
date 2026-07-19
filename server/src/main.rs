@@ -33,6 +33,9 @@ const UPSERT_DEVICE_SQL: &str = r#"
     ON DUPLICATE KEY UPDATE
         name = VALUES(name), platform = VALUES(platform), updated_at = VALUES(updated_at)
 "#;
+const LOCK_DEVICE_SQL: &str = "SELECT id FROM devices WHERE id = ? FOR UPDATE";
+const PRUNE_DEVICE_LOCATIONS_SQL: &str =
+    "DELETE FROM locations WHERE device_id = ? AND received_at < ?";
 
 #[derive(Clone)]
 struct AppState {
@@ -493,7 +496,6 @@ async fn update_location(
         received_at: Utc::now(),
     };
     let device = state.store.insert_location(id, location).await?;
-    run_auto_cleanup(&state).await;
     Ok(Json(device))
 }
 
@@ -1294,7 +1296,10 @@ impl Store {
 
     async fn insert_location(&self, id: Uuid, location: Location) -> Result<Device, ApiError> {
         let mut tx = self.db.begin().await?;
-        let exists = sqlx::query("SELECT id FROM devices WHERE id = ?")
+        // Lock the parent row first so concurrent reports for one device acquire
+        // locks in the same order. This also keeps device deletion from racing the
+        // location insert through the foreign key.
+        let exists = sqlx::query(LOCK_DEVICE_SQL)
             .bind(id.to_string())
             .fetch_optional(&mut *tx)
             .await?;
@@ -1329,7 +1334,11 @@ impl Store {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM locations WHERE received_at < ?")
+        // Each report only owns retention cleanup for its device. A global delete
+        // here makes unrelated devices contend and can deadlock with cascading
+        // stale-device deletion.
+        sqlx::query(PRUNE_DEVICE_LOCATIONS_SQL)
+            .bind(id.to_string())
             .bind(time_to_text(Utc::now() - Duration::days(7)))
             .execute(&mut *tx)
             .await?;
@@ -1641,6 +1650,13 @@ mod tests {
     fn mysql_upsert_uses_anonymous_placeholders() {
         assert!(!UPSERT_DEVICE_SQL.contains("?1"));
         assert_eq!(UPSERT_DEVICE_SQL.matches('?').count(), 5);
+    }
+
+    #[test]
+    fn location_write_locks_and_prunes_one_device() {
+        assert!(LOCK_DEVICE_SQL.ends_with("FOR UPDATE"));
+        assert!(PRUNE_DEVICE_LOCATIONS_SQL.contains("device_id = ?"));
+        assert_eq!(PRUNE_DEVICE_LOCATIONS_SQL.matches('?').count(), 2);
     }
 
     fn test_state(admin_path: &str) -> AppState {
