@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS locations (
     received_at VARCHAR(35) NOT NULL,
     CONSTRAINT fk_locations_device FOREIGN KEY (device_id)
         REFERENCES devices(id) ON DELETE CASCADE,
-    INDEX idx_locations_device_received (device_id, received_at, id)
+    INDEX idx_locations_device_received (device_id, received_at, id),
+    INDEX idx_locations_received (received_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS settings (

@@ -27,6 +27,8 @@ const TOKEN_CHARS: &[u8] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()-_=+[]{}:,.?/";
 const ADMIN_SESSION_COOKIE: &str = "guideng_admin_session";
 const AUTO_CLEANUP_DAYS_KEY: &str = "admin.auto_cleanup_days";
+const LOCATION_RETENTION_DAYS: i64 = 7;
+const LOCATION_CLEANUP_BATCH_SIZE: u64 = 1_000;
 const UPSERT_DEVICE_SQL: &str = r#"
     INSERT INTO devices (id, name, platform, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?)
@@ -34,8 +36,7 @@ const UPSERT_DEVICE_SQL: &str = r#"
         name = VALUES(name), platform = VALUES(platform), updated_at = VALUES(updated_at)
 "#;
 const LOCK_DEVICE_SQL: &str = "SELECT id FROM devices WHERE id = ? FOR UPDATE";
-const PRUNE_DEVICE_LOCATIONS_SQL: &str =
-    "DELETE FROM locations WHERE device_id = ? AND received_at < ?";
+const PRUNE_LOCATIONS_SQL: &str = "DELETE FROM locations WHERE received_at < ? LIMIT ?";
 
 #[derive(Clone)]
 struct AppState {
@@ -226,6 +227,7 @@ async fn main() -> Result<()> {
         .route("/auto-cleanup", post(admin_set_auto_cleanup));
 
     spawn_auto_cleanup(state.clone());
+    spawn_location_cleanup(state.clone());
 
     let admin_path = state.admin_path.as_str().to_string();
     let app = Router::new()
@@ -1176,6 +1178,33 @@ fn spawn_auto_cleanup(state: AppState) {
     });
 }
 
+fn spawn_location_cleanup(state: AppState) {
+    tokio::spawn(async move {
+        run_location_cleanup(&state).await;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60 * 24));
+        // The first tick is immediate; startup cleanup above already handled it.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            run_location_cleanup(&state).await;
+        }
+    });
+}
+
+async fn run_location_cleanup(state: &AppState) {
+    match state
+        .store
+        .delete_expired_locations(LOCATION_RETENTION_DAYS)
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            tracing::info!("location retention cleanup deleted {deleted} records")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!("location retention cleanup failed: {}", error.message),
+    }
+}
+
 async fn run_auto_cleanup(state: &AppState) {
     match state.store.auto_cleanup_days().await {
         Ok(Some(days)) => match state.store.delete_stale_devices(days).await {
@@ -1208,8 +1237,12 @@ fn validate_location(payload: &LocationRequest) -> Result<(), ApiError> {
 
 impl Store {
     async fn open(database_url: &str) -> Result<Self> {
+        let max_connections = env::var("GUIDENG_DB_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
         let db = MySqlPoolOptions::new()
-            .max_connections(20)
+            .max_connections(max_connections)
             .connect(database_url)
             .await
             .context("failed to connect to MySQL")?;
@@ -1232,6 +1265,24 @@ impl Store {
             .filter(|statement| !statement.is_empty())
         {
             sqlx::query(statement).execute(&self.db).await?;
+        }
+        // CREATE TABLE does not add newly declared indexes to an existing table.
+        // Install the retention index as a small, idempotent schema migration.
+        let retention_index_exists: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE()
+              AND table_name = 'locations'
+              AND index_name = 'idx_locations_received'
+            "#,
+        )
+        .fetch_one(&self.db)
+        .await?;
+        if retention_index_exists == 0 {
+            sqlx::query("ALTER TABLE locations ADD INDEX idx_locations_received (received_at)")
+                .execute(&self.db)
+                .await?;
         }
         Ok(())
     }
@@ -1334,16 +1385,26 @@ impl Store {
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
-        // Each report only owns retention cleanup for its device. A global delete
-        // here makes unrelated devices contend and can deadlock with cascading
-        // stale-device deletion.
-        sqlx::query(PRUNE_DEVICE_LOCATIONS_SQL)
-            .bind(id.to_string())
-            .bind(time_to_text(Utc::now() - Duration::days(7)))
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         self.device_by_id(id).await
+    }
+
+    async fn delete_expired_locations(&self, days: i64) -> Result<u64, ApiError> {
+        let cutoff = time_to_text(Utc::now() - Duration::days(days));
+        let mut deleted = 0;
+        loop {
+            let affected = sqlx::query(PRUNE_LOCATIONS_SQL)
+                .bind(&cutoff)
+                .bind(LOCATION_CLEANUP_BATCH_SIZE)
+                .execute(&self.db)
+                .await?
+                .rows_affected();
+            deleted += affected;
+            if affected < LOCATION_CLEANUP_BATCH_SIZE {
+                return Ok(deleted);
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn list_admin_devices(&self) -> Result<Vec<AdminDevice>, ApiError> {
@@ -1653,10 +1714,10 @@ mod tests {
     }
 
     #[test]
-    fn location_write_locks_and_prunes_one_device() {
+    fn location_write_locks_and_cleanup_is_batched() {
         assert!(LOCK_DEVICE_SQL.ends_with("FOR UPDATE"));
-        assert!(PRUNE_DEVICE_LOCATIONS_SQL.contains("device_id = ?"));
-        assert_eq!(PRUNE_DEVICE_LOCATIONS_SQL.matches('?').count(), 2);
+        assert!(PRUNE_LOCATIONS_SQL.contains("received_at < ?"));
+        assert!(PRUNE_LOCATIONS_SQL.contains("LIMIT ?"));
     }
 
     fn test_state(admin_path: &str) -> AppState {
