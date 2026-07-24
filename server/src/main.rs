@@ -3,6 +3,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration as StdDuration,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -29,6 +30,10 @@ const ADMIN_SESSION_COOKIE: &str = "guideng_admin_session";
 const AUTO_CLEANUP_DAYS_KEY: &str = "admin.auto_cleanup_days";
 const LOCATION_RETENTION_DAYS: i64 = 7;
 const LOCATION_CLEANUP_BATCH_SIZE: u64 = 1_000;
+const LOCATION_CLEANUP_MAX_BATCHES: usize = 10;
+const LOCATION_CLEANUP_BATCH_PAUSE: StdDuration = StdDuration::from_millis(250);
+const LOCATION_CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(60 * 60);
+const DB_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const UPSERT_DEVICE_SQL: &str = r#"
     INSERT INTO devices (id, name, platform, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?)
@@ -1180,9 +1185,9 @@ fn spawn_auto_cleanup(state: AppState) {
 
 fn spawn_location_cleanup(state: AppState) {
     tokio::spawn(async move {
-        run_location_cleanup(&state).await;
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60 * 24));
-        // The first tick is immediate; startup cleanup above already handled it.
+        // Do not compete with startup traffic or schema initialization. Tokio
+        // intervals tick immediately, so consume that tick before entering the loop.
+        let mut interval = tokio::time::interval(LOCATION_CLEANUP_INTERVAL);
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -1243,6 +1248,7 @@ impl Store {
             .unwrap_or(5);
         let db = MySqlPoolOptions::new()
             .max_connections(max_connections)
+            .acquire_timeout(DB_ACQUIRE_TIMEOUT)
             .connect(database_url)
             .await
             .context("failed to connect to MySQL")?;
@@ -1392,7 +1398,7 @@ impl Store {
     async fn delete_expired_locations(&self, days: i64) -> Result<u64, ApiError> {
         let cutoff = time_to_text(Utc::now() - Duration::days(days));
         let mut deleted = 0;
-        loop {
+        for batch in 0..LOCATION_CLEANUP_MAX_BATCHES {
             let affected = sqlx::query(PRUNE_LOCATIONS_SQL)
                 .bind(&cutoff)
                 .bind(LOCATION_CLEANUP_BATCH_SIZE)
@@ -1403,8 +1409,11 @@ impl Store {
             if affected < LOCATION_CLEANUP_BATCH_SIZE {
                 return Ok(deleted);
             }
-            tokio::task::yield_now().await;
+            if batch + 1 < LOCATION_CLEANUP_MAX_BATCHES {
+                tokio::time::sleep(LOCATION_CLEANUP_BATCH_PAUSE).await;
+            }
         }
+        Ok(deleted)
     }
 
     async fn list_admin_devices(&self) -> Result<Vec<AdminDevice>, ApiError> {
@@ -1693,7 +1702,14 @@ impl From<anyhow::Error> for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        anyhow::Error::from(error).into()
+        if matches!(error, sqlx::Error::PoolTimedOut) {
+            Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "database is busy; please retry shortly".to_string(),
+            }
+        } else {
+            anyhow::Error::from(error).into()
+        }
     }
 }
 
@@ -1718,6 +1734,9 @@ mod tests {
         assert!(LOCK_DEVICE_SQL.ends_with("FOR UPDATE"));
         assert!(PRUNE_LOCATIONS_SQL.contains("received_at < ?"));
         assert!(PRUNE_LOCATIONS_SQL.contains("LIMIT ?"));
+        assert!(LOCATION_CLEANUP_MAX_BATCHES > 0);
+        assert!(LOCATION_CLEANUP_BATCH_PAUSE > StdDuration::ZERO);
+        assert!(LOCATION_CLEANUP_INTERVAL >= StdDuration::from_secs(60));
     }
 
     fn test_state(admin_path: &str) -> AppState {
